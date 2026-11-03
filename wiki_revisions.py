@@ -8,7 +8,12 @@ Library use:
     revs = get_revision_history("en", "Marie Curie")
     print(revs[0].to_dict())
 
-CLI use:
+Categories / links:
+    get_page_categories("en", "Marie Curie")
+    get_category_members("en", "Nobel laureates in Physics")
+    get_category_links("en", "Nobel laureates in Physics", only_within_category=True)
+
+CLI use (revisions only):
     python wiki_revisions.py en "Marie Curie" -o marie_curie.json
     python wiki_revisions.py en "Marie Curie" -o marie_curie.csv
 
@@ -22,8 +27,10 @@ import difflib
 import ipaddress
 import itertools
 import json
+import os
 import re
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
@@ -31,12 +38,12 @@ from typing import Callable, Iterable, Iterator, Optional
 
 import requests
 
-# Wikimedia asks for a descriptive User-Agent with contact details. CHANGE THIS.
-USER_AGENT = "wiki-revisions/1.0 oskarosw3@gmail.com"
+# Wikimedia asks for a descriptive User-Agent with contact details.
+USER_AGENT = "wiki-revisions/1.0 oskarosw3@gmail.com)"
 
 # Local user groups counted as "mod". Add "rollbacker", "patroller", etc. if you want them.
 # (Wikipedia has no formal "moderator" role; administrators = "sysop" are the closest.)
-MOD_GROUPS = {"sysop", "bureaucrat", "checkuser", "oversight", "suppress", "interface-admin", "rollbacker", "patroller"}
+MOD_GROUPS = {"sysop", "bureaucrat", "checkuser", "oversight", "suppress", "interface-admin"}
 
 # Change tags added by MediaWiki itself to edits that revert something.
 REVERT_TAGS = {
@@ -377,46 +384,167 @@ def attach_user_groups(revs: list[Revision], api: WikiAPI,
         r.is_mod = bool(set(g) & set(mod_groups))
 
 
+class _Throttle:
+    """Shared by all scoring threads: spaces requests out and pauses everyone on a 429."""
+
+    def __init__(self, per_hour: Optional[float] = None):
+        self.lock = threading.Lock()
+        self.interval = 3600.0 / per_hour if per_hour else 0.0
+        self.not_before = 0.0       # earliest time the next request may start
+        self.pause_until = 0.0      # end of the current rate-limit pause
+        self.hits = 0               # consecutive rate-limit episodes (for backoff)
+
+    def reserve(self) -> float:
+        """Reserve the next request slot; returns how long the caller must wait."""
+        with self.lock:
+            now = time.monotonic()
+            start = max(now, self.not_before)
+            self.not_before = start + self.interval
+            return start - now
+
+    def rate_limited(self, retry_after: Optional[float]) -> float:
+        """Register a 429. Returns the new pause length, or 0 if a pause is already running."""
+        with self.lock:
+            now = time.monotonic()
+            if now < self.pause_until:
+                return 0.0
+            self.hits += 1
+            delay = retry_after or min(30 * 2 ** (self.hits - 1), 900)
+            self.pause_until = now + delay
+            self.not_before = max(self.not_before, self.pause_until)
+            return delay
+
+
+def _load_cache(path: Optional[str]) -> dict:
+    if path and os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            pass
+    return {}
+
+
+def _save_cache(path: Optional[str], cache: dict) -> None:
+    if path:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cache, f)
+        os.replace(tmp, path)
+
+
 def score_revert_risk(revs: list[Revision], lang: str, model: str = DEFAULT_RISK_MODEL,
                       user_agent: str = USER_AGENT, max_workers: int = 4,
+                      token: Optional[str] = None, max_per_hour: Optional[float] = None,
+                      cache_path: Optional[str] = None,
+                      score_filter: Optional[Callable[[Revision], bool]] = None,
                       on_progress: Optional[Callable[[int], None]] = None) -> int:
-    """Score every revision with Wikimedia's Lift Wing revert-risk model (1 request each).
-    Fills revert_risk (0-1) and revert_risk_pred. Returns how many could not be scored."""
+    """
+    Score revisions with Wikimedia's Lift Wing revert-risk model (1 request each).
+    Fills revert_risk (0-1) and revert_risk_pred. Returns how many could not be scored.
+
+    * Rate limits (HTTP 429) pause ALL workers for Retry-After (or an exponential backoff
+      up to 15 min) and then retry - nothing is silently dropped.
+    * cache_path: scores are saved as they arrive, so an interrupted run resumes where it stopped.
+    * token: Wikimedia API token (sent as a Bearer token), which normally earns a higher limit.
+    * max_per_hour: space requests out to stay under a known limit (e.g. 450).
+    * score_filter: only score revisions for which this returns True (fewer requests).
+    """
     url = LIFTWING_URL.format(model=model)
     session = requests.Session()
     session.headers["User-Agent"] = user_agent
+    if token:
+        session.headers["Authorization"] = f"Bearer {token}"
+    throttle = _Throttle(max_per_hour)
+    stop = threading.Event()
+    shown_headers = []
+
+    cache = _load_cache(cache_path)
+    key = lambda r: f"{lang}:{model}:{r.revid}"
+    todo = []
+    for r in revs:
+        if score_filter and not score_filter(r):
+            continue
+        hit = cache.get(key(r), "miss")
+        if hit == "miss":
+            todo.append(r)
+        elif hit is not None:
+            r.revert_risk, r.revert_risk_pred = hit
+    if cache_path and len(revs) != len(todo):
+        print(f"  scoring: {len(cache)} cached, {len(todo)} to fetch", file=sys.stderr)
 
     def score_one(rev: Revision):
-        for attempt in range(6):
+        """-> ('ok', (risk, pred)) | ('none', None) permanently unscoreable | ('fail', None)"""
+        errors = 0
+        while not stop.is_set():
+            if stop.wait(throttle.reserve()):
+                break
             try:
                 resp = session.post(url, json={"rev_id": rev.revid, "lang": lang}, timeout=60)
             except requests.RequestException:
-                time.sleep(min(2 ** attempt, 30))
+                errors += 1
+                if errors > 5:
+                    return "fail", None
+                stop.wait(min(2 ** errors, 30))
                 continue
-            if resp.status_code == 429 or resp.status_code >= 500:
-                time.sleep(_retry_delay(resp, attempt))
+            if resp.status_code == 429:
+                if not shown_headers:       # once: show what the server says about its limit
+                    shown_headers.append(1)
+                    hdrs = {k: v for k, v in resp.headers.items()
+                            if "limit" in k.lower() or k.lower() == "retry-after"}
+                    print(f"  rate limited (429). headers: {hdrs} body: {resp.text[:200]!r}",
+                          file=sys.stderr)
+                try:
+                    retry_after = float(resp.headers["Retry-After"])
+                except (KeyError, ValueError):
+                    retry_after = None
+                delay = throttle.rate_limited(retry_after)
+                if delay:
+                    print(f"  rate limited - pausing {delay:.0f}s (Ctrl-C is safe: "
+                          f"progress is kept{' in ' + cache_path if cache_path else ''})",
+                          file=sys.stderr)
+                continue
+            if resp.status_code >= 500:
+                errors += 1
+                if errors > 5:
+                    return "fail", None
+                stop.wait(min(2 ** errors, 30))
                 continue
             if resp.status_code != 200:
-                return None                      # e.g. deleted revision: model can't score it
+                return "none", None          # e.g. deleted revision: model can't score it
+            throttle.hits = 0
             out = resp.json().get("output", {})
-            return out.get("probabilities", {}).get("true"), out.get("prediction")
-        return None
+            return "ok", (out.get("probabilities", {}).get("true"), out.get("prediction"))
+        return "fail", None
 
     failed = 0
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        for n, (rev, res) in enumerate(zip(revs, pool.map(score_one, revs)), 1):
-            if res is None or res[0] is None:
+    pool = ThreadPoolExecutor(max_workers=max_workers)
+    try:
+        for n, (rev, (status, val)) in enumerate(zip(todo, pool.map(score_one, todo)), 1):
+            if status == "ok" and val[0] is not None:
+                rev.revert_risk, rev.revert_risk_pred = val
+                cache[key(rev)] = list(val)
+            elif status == "none":
+                cache[key(rev)] = None
                 failed += 1
             else:
-                rev.revert_risk, rev.revert_risk_pred = res
+                failed += 1
+            if cache_path and n % 50 == 0:
+                _save_cache(cache_path, cache)
             if on_progress and n % 250 == 0:
                 on_progress(n)
+    finally:                                  # also runs on Ctrl-C: don't hang, keep progress
+        stop.set()
+        pool.shutdown(wait=False, cancel_futures=True)
+        _save_cache(cache_path, cache)
     return failed
 
 
 def get_revision_history(lang: str, title: str, *, keep_text: bool = False,
                          plain_text: bool = True, score: bool = True,
                          risk_model: str = DEFAULT_RISK_MODEL, score_workers: int = 4,
+                         score_token: Optional[str] = None, score_rate: Optional[float] = None,
+                         score_cache: Optional[str] = None, score_skip_bots: bool = False,
                          with_groups: bool = True, mod_groups: set = MOD_GROUPS,
                          max_revisions: Optional[int] = None,
                          user_agent: str = USER_AGENT, progress: bool = True) -> list[Revision]:
@@ -433,10 +561,222 @@ def get_revision_history(lang: str, title: str, *, keep_text: bool = False,
     if with_groups:
         attach_user_groups(revs, api, mod_groups)
     if score:
-        failed = score_revert_risk(revs, lang, risk_model, user_agent, score_workers, note("scored"))
+        failed = score_revert_risk(
+            revs, lang, risk_model, user_agent, score_workers,
+            token=score_token or os.environ.get("WIKIMEDIA_API_TOKEN"),
+            max_per_hour=score_rate, cache_path=score_cache,
+            score_filter=(lambda r: not r.is_bot) if score_skip_bots else None,
+            on_progress=note("scored"))
         if failed and progress:
             print(f"  {failed} revisions could not be scored (left empty)", file=sys.stderr)
     return revs
+
+
+# --------------------------------------------------------------------------- #
+# Categories and links
+# --------------------------------------------------------------------------- #
+def _iter_list(api: WikiAPI, list_key: str, **params) -> Iterator[dict]:
+    """Yield every entry of a list=... query, following API continuation."""
+    while True:
+        data = api.get(**params)
+        yield from data.get("query", {}).get(list_key, [])
+        if "continue" not in data:
+            return
+        params.update(data["continue"])
+
+
+def _prop_for_titles(api: WikiAPI, titles: list[str], prop: str, list_key: str,
+                     redirects: bool = False, **extra) -> tuple[dict, set]:
+    """prop=... for many pages (50 per request, with continuation).
+    Returns ({page title: [entries]}, {titles of missing pages})."""
+    out: dict[str, list] = {}
+    missing: set = set()
+    for i in range(0, len(titles), 50):
+        params = dict(action="query", prop=prop, titles="|".join(titles[i:i + 50]), **extra)
+        if redirects:
+            params["redirects"] = 1
+        while True:
+            data = api.get(**params)
+            for page in data.get("query", {}).get("pages", []):
+                out.setdefault(page["title"], []).extend(page.get(list_key, []))
+                if page.get("missing"):
+                    missing.add(page["title"])
+            if "continue" not in data:
+                break
+            params.update(data["continue"])
+    return out, missing
+
+
+def _category_title(name: str) -> str:
+    name = name.strip().replace("_", " ")
+    if name.lower().startswith("category:"):
+        name = name[len("category:"):].strip()
+    return "Category:" + name       # the canonical English prefix works on every wiki
+
+
+def _strip_ns(title: str) -> str:
+    return title.split(":", 1)[1] if ":" in title else title
+
+def _cat_key(name: str) -> str:
+    """Comparison key for a category name: ignores a 'Category:' prefix, underscores,
+    surrounding spaces and the case of the first letter (MediaWiki ignores it too)."""
+    name = name.strip().replace("_", " ")
+    if name.lower().startswith("category:"):
+        name = name[len("category:"):].strip()
+    return name[:1].lower() + name[1:]
+ 
+
+
+def get_categories_for_pages(lang: str, titles: list[str], *, include_hidden: bool = False,
+                             user_agent: str = USER_AGENT) -> dict[str, list[str]]:
+    """{page title: [category names]} for many pages at once (current version of each page)."""
+    api = WikiAPI(lang, user_agent)
+    extra = {} if include_hidden else {"clshow": "!hidden"}
+    out, _ = _prop_for_titles(api, list(titles), "categories", "categories",
+                              cllimit="max", **extra)
+    return {t: [_strip_ns(c["title"]) for c in cats] for t, cats in out.items()}
+
+
+def get_page_categories(lang: str, title: str, *, include_hidden: bool = False,
+                        user_agent: str = USER_AGENT) -> list[str]:
+    """
+    Categories of one page, as names without the 'Category:' prefix.
+    Follows redirects. Hidden maintenance categories ("Articles with short description",
+    ...) are left out unless include_hidden=True. Reflects the page as it is NOW.
+    """
+    api = WikiAPI(lang, user_agent)
+    extra = {} if include_hidden else {"clshow": "!hidden"}
+    out, missing = _prop_for_titles(api, [title], "categories", "categories",
+                                    redirects=True, cllimit="max", **extra)
+    if missing or not out:
+        raise WikiAPIError(f"page not found: {title!r}")
+    return [_strip_ns(c["title"]) for cats in out.values() for c in cats]
+
+
+def get_category_members(lang: str, category: str, *, namespaces: str = "0",
+                         recursive: bool = False, max_depth: int = 2,
+                         max_pages: Optional[int] = None,
+                         skip_categories: Optional[Iterable[str]] = None,
+                         user_agent: str = USER_AGENT) -> list[dict]:
+    """
+    Pages in a category: [{"title", "pageid", "ns", "category", "depth"}, ...].
+ 
+    namespaces: "0" = articles only; "0|1" = articles + talk pages; "*" = everything.
+    recursive:  also walk subcategories, up to max_depth levels (cycles are handled).
+                Big topic trees (e.g. "Physics") hold thousands of subcategories and
+                drift off-topic quickly, so keep max_depth small and/or set max_pages.
+    skip_categories: categories not to visit, given as bare names or with the "Category:"
+                prefix; underscores and first-letter case don't matter. A skipped category
+                and everything reachable only through it is left out. A page that is ALSO
+                directly in a category you do visit is still returned.
+    """
+    api = WikiAPI(lang, user_agent)
+    skip = {_cat_key(c) for c in (skip_categories or ())}
+    if _cat_key(category) in skip:
+        return []
+    start = _category_title(category)
+    seen_cats, queue = {_cat_key(start)}, [(start, 0)]
+    members: dict[str, dict] = {}
+    ns_filter = {} if namespaces == "*" else {"cmnamespace": namespaces}
+ 
+    while queue:
+        cat, depth = queue.pop(0)
+        for m in _iter_list(api, "categorymembers", action="query", list="categorymembers",
+                            cmtitle=cat, cmtype="page|file", cmlimit="max", **ns_filter):
+            if m["title"] not in members:
+                members[m["title"]] = {"title": m["title"], "pageid": m["pageid"],
+                                       "ns": m["ns"], "category": _strip_ns(cat), "depth": depth}
+                if max_pages and len(members) >= max_pages:
+                    return list(members.values())
+        if recursive and depth < max_depth:
+            for sub in _iter_list(api, "categorymembers", action="query", list="categorymembers",
+                                  cmtitle=cat, cmtype="subcat", cmlimit="max"):
+                key = _cat_key(_strip_ns(sub["title"]))   # API titles carry the wiki's own prefix
+                if key not in seen_cats and key not in skip:
+                    seen_cats.add(key)
+                    queue.append((sub["title"], depth + 1))
+    return list(members.values())
+
+
+
+def get_links_for_pages(lang: str, titles: list[str], *, namespaces: str = "0",
+                        user_agent: str = USER_AGENT) -> dict[str, list[str]]:
+    """{page title: [titles it links to]} (outgoing links, 50 pages per request).
+    Includes links that come from templates such as navboxes, not just the article body."""
+    api = WikiAPI(lang, user_agent)
+    extra = {} if namespaces == "*" else {"plnamespace": namespaces}
+    out, _ = _prop_for_titles(api, list(titles), "links", "links", pllimit="max", **extra)
+    return {t: [l["title"] for l in links] for t, links in out.items()}
+
+
+def get_category_links(lang: str, category: str, *, recursive: bool = False, max_depth: int = 2,
+                       max_pages: Optional[int] = None, member_namespaces: str = "0",
+                       link_namespaces: str = "0", only_within_category: bool = False,
+                       user_agent: str = USER_AGENT) -> list[tuple[str, str]]:
+    """
+    Every link going OUT of the pages in a category, as (source, target) pairs.
+    only_within_category=True keeps just the links between the category's own pages
+    (a ready-made network). For links coming IN, see the note on prop=linkshere.
+    """
+    members = get_category_members(lang, category, namespaces=member_namespaces,
+                                   recursive=recursive, max_depth=max_depth,
+                                   max_pages=max_pages, user_agent=user_agent)
+    titles = [m["title"] for m in members]
+    links = get_links_for_pages(lang, titles, namespaces=link_namespaces, user_agent=user_agent)
+    inside = set(titles)
+    return [(src, dst) for src, dsts in links.items() for dst in dsts
+            if not only_within_category or dst in inside]
+
+
+def _fetch_langlinks(api: WikiAPI, title: str, dest_lang: Optional[str] = None) -> tuple[str, dict]:
+    """-> (title after following redirects, {language code: title in that language})."""
+    params = dict(action="query", prop="langlinks", titles=title, redirects=1, lllimit="max")
+    if dest_lang:
+        params["lllang"] = dest_lang
+    links: dict[str, str] = {}
+    resolved = title
+    while True:
+        data = api.get(**params)
+        pages = data.get("query", {}).get("pages", [])
+        if not pages or pages[0].get("missing") or pages[0].get("invalid"):
+            raise WikiAPIError(f"page not found: {title!r}")
+        resolved = pages[0]["title"]
+        for ll in pages[0].get("langlinks", []):
+            links[ll["lang"]] = ll["title"]
+        if "continue" not in data:
+            return resolved, links
+        params.update(data["continue"])
+ 
+ 
+def get_article_in_language(src_lang: str, title: str, dest_lang: str, *,
+                            user_agent: str = USER_AGENT) -> Optional[str]:
+    """
+    Title of the same article on another language's Wikipedia, or None if there is none.
+ 
+        get_article_in_language("en", "Giant panda", "fr")   ->  "Panda géant"
+ 
+    This uses the same interlanguage links that power the language menu on the site,
+    so it works when the titles differ ("Giant panda" vs "Panda géant"). Redirects on
+    the source side are followed ("Panda bear" -> "Giant panda"). It deliberately does
+    NOT fall back to guessing the same title in the other language, because identical
+    titles can mean different things. Raises WikiAPIError if the source page doesn't exist.
+    """
+    api = WikiAPI(src_lang, user_agent)
+    if dest_lang == src_lang:
+        return _fetch_langlinks(api, title)[0]
+    _, links = _fetch_langlinks(api, title, dest_lang)
+    return links.get(dest_lang)
+ 
+ 
+def get_language_versions(src_lang: str, title: str, *,
+                          user_agent: str = USER_AGENT) -> dict[str, str]:
+    """
+    {language code: article title} for EVERY language the article exists in, in a single
+    request (the source language is included). Handy for looping over many languages.
+    """
+    api = WikiAPI(src_lang, user_agent)
+    resolved, links = _fetch_langlinks(api, title)
+    return {src_lang: resolved, **links}
 
 
 # --------------------------------------------------------------------------- #
@@ -478,13 +818,23 @@ def main() -> None:
     p.add_argument("--risk-model", default=DEFAULT_RISK_MODEL,
                    help="revertrisk-language-agnostic (default) or revertrisk-multilingual")
     p.add_argument("--score-workers", type=int, default=4, help="parallel scoring requests")
+    p.add_argument("--token", default=None,
+                   help="Wikimedia API token for a higher rate limit (or set WIKIMEDIA_API_TOKEN)")
+    p.add_argument("--score-rate", type=float, default=None,
+                   help="max scoring requests per hour (spaces requests out), e.g. 450")
+    p.add_argument("--score-cache", default=None,
+                   help="where to save scores so reruns resume (default: <output>.scores.json)")
+    p.add_argument("--score-skip-bots", action="store_true", help="don't score edits by bots")
     p.add_argument("--max", type=int, default=None, help="only the first N revisions")
     p.add_argument("--user-agent", default=USER_AGENT)
     a = p.parse_args()
 
     revs = get_revision_history(a.lang, a.title, keep_text=a.text, plain_text=not a.no_plain,
                                 score=not a.no_score, risk_model=a.risk_model,
-                                score_workers=a.score_workers, with_groups=not a.no_groups,
+                                score_workers=a.score_workers, score_token=a.token,
+                                score_rate=a.score_rate, score_skip_bots=a.score_skip_bots,
+                                score_cache=a.score_cache or a.output + ".scores.json",
+                                with_groups=not a.no_groups,
                                 max_revisions=a.max, user_agent=a.user_agent)
     save(revs, a.output)
     print(f"Saved {len(revs)} revisions to {a.output}", file=sys.stderr)
