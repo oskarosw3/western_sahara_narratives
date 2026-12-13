@@ -15,6 +15,10 @@ The list of Newspapers for El País, La Vanguardia, Público and The Guardian wa
 
 - spanish_newspapers_processing.ipynb: Jupyter notebook to retrieve all Spanish newspapers and The Guardian
 
+- abc_sahara.xlsx: Retrieved articles with abc_scrape2.py
+
+- TimesMatin_notfinal.xlsx: Retrieved fully with GrokBot, newspapers in English and French
+
 *Running Fighting Words*:
 
 - fighting_words_multilang.py: Python script to run Fighting Words algorithm
