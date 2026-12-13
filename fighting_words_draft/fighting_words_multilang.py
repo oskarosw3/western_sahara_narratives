@@ -3,8 +3,9 @@ Fighting words (Monroe, Colaresi & Quinn 2008: weighted log-odds with an
 informative Dirichlet prior), run separately for each language:
 the most distinctive words of each stance vs. all other stances.
 
+- Requirements
 pip install pandas numpy scikit-learn openpyxl stopwordsiso
-python3 fighting_words_multilang.py --csv data.csv --out fighting_words.xlsx
+Run command: python3 fighting_words_multilang.py --csv data.csv --out fighting_words.xlsx
 
 AI Disclosure use: the full script was designed by GrokBot
 """
