@@ -3,3 +3,5 @@ numpy
 scikit-learn
 openpyxl 
 stopwordsiso
+curl_cffi 
+beautifulsoup4

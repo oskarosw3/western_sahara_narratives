@@ -3,6 +3,10 @@ Requires: pip install curl_cffi beautifulsoup4 openpyxl
 Usage: python3 abc_scrape.py [--limit N] [--out file.xlsx]
 Listing: GET search page (36 results), then POST /ajax/v2/archive/search/ with hemerotecaOffset.
 Per item: GET archive page, take the 'Descripción' block (OCR text of the page) + JSON-LD datePublished.
+
+AI Disclosure Use:
+
+This script was generated with Grok Bot. The search terms were manually derived.
 """
 import sys, time, json, argparse, re, os, urllib.parse
 from bs4 import BeautifulSoup
