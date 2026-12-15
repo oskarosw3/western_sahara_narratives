@@ -9,10 +9,14 @@ AI Disclosure Use:
 This script was generated with Grok Bot. The search terms were manually derived.
 """
 import sys, time, json, argparse, re, os, urllib.parse
+from pathlib import Path
 from bs4 import BeautifulSoup
 from curl_cffi import requests
 from openpyxl import Workbook
 
+
+# <repo>/data/newspapers_data, wherever the script is started from
+DATA_DIR = Path(__file__).resolve().parents[2] / "data" / "newspapers_data"
 
 SEARCH = ("https://www.abc.es/archivo/buscador/?tipo=hemeroteca&fechaDesde=1970-1-1&fechaHasta=2026-1-1"
           "&publicacion=ABC&edicion=Madrid&sortDate=asc&allWords=S%C3%A1hara%20Marruecos%20Polisario%20Saharaui&exactWords=S%C3%A1hara")
@@ -78,7 +82,7 @@ def article(it):
     return {"date": date, "description": full[:32000], "short": short, "url": it["url"]}
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(); ap.add_argument("--limit", type=int); ap.add_argument("--out", default="abc_sahara.xlsx")
+    ap = argparse.ArgumentParser(); ap.add_argument("--limit", type=int); ap.add_argument("--out", default=str(DATA_DIR / "abc_sahara.xlsx"))
     a = ap.parse_args()
     total, items = list_all(a.limit)
     rows = []

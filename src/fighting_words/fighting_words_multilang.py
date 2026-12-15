@@ -5,18 +5,24 @@ the most distinctive words of each stance vs. all other stances.
 
 - Requirements
 pip install pandas numpy scikit-learn openpyxl stopwordsiso
-Run command: python3 fighting_words_multilang.py --csv data.csv --out fighting_words.xlsx
+Run command: python3 fighting_words_multilang.py
+  reads data/newspapers_data/all_newspapers_with_stances.csv and writes
+  data/newspapers_data/fighting_words.xlsx; use --csv / --out for other files
 
 AI Disclosure use: the full script was designed by GrokBot
 """
 import argparse
 import re
 import unicodedata
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import stopwordsiso
 from sklearn.feature_extraction.text import CountVectorizer
+
+# <repo>/data/newspapers_data, wherever the script is started from
+DATA_DIR = Path(__file__).resolve().parents[2] / "data" / "newspapers_data"
 
 TEXT_COL = "content"
 LANG_COL = "lang"
@@ -115,8 +121,8 @@ def run_language(df_lang, lang, args):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--csv", required=True)
-    p.add_argument("--out", default="fighting_words.xlsx")
+    p.add_argument("--csv", default=DATA_DIR / "all_newspapers_with_stances.csv")
+    p.add_argument("--out", default=DATA_DIR / "fighting_words.xlsx")
     p.add_argument("--top", type=int, default=30, help="words per stance")
     p.add_argument("--min_df", type=int, default=5, help="drop words in fewer docs (OCR noise)")
     p.add_argument("--prior", choices=["informative", "uniform"], default="informative")
