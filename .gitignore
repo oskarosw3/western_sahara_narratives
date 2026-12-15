@@ -1,3 +1,17 @@
 IGNORE
 __pycache__
 .DS_Store
+ Notatki/
+Wikipedia/
+codebook/
+data_organisation/
+inital_newspaper_analysis.ipynb
+labeled_LLM_edits/
+labeled_edits/
+newspaper_data/
+scraped_revisions/
+sending_data/
+*checkpoint.ipynb
+*checkpoint.py
+Notatki/
+Wikipedia/
