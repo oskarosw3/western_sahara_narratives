@@ -5,10 +5,7 @@ openpyxl
 stopwordsiso
 curl_cffi 
 beautifulsoup4
-csv
-re
-time
-datetime
-urllib.parse
 requests
 mwparserfromhell
+tqdm
+matplotlib
