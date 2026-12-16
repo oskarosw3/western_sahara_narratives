@@ -25,7 +25,7 @@ Folders marked with * are not on GitHub due to size limitation
 
 ## Run
 
-The project is modular, and it is possible to reproduce each part of the pipeline using the existing notebooks and scripts. It is not advisable to do so due to requirement of scraping the newspapers and wikipedia revisions again. In the case of a need of reproduction from a certain stage, please contact the authors.
+The project is modular, and it is possible to reproduce each part of the pipeline using the existing notebooks and scripts. It is not advisable to do so due to requirement of scraping the newspapers and wikipedia revisions again, with addition to using an API of an LLM to label the edits. In the case of a need of reproduction from a certain stage, please contact the authors.
 
 ### Revision analysis
 
