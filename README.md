@@ -29,7 +29,7 @@ The project is modular, and it is possible to reproduce each part of the pipelin
 
 ### Revision analysis
 
-To achieve the final results based on the labeled edits,  run all the cells in analysis_of_wikipedia_revisions.ipynb with all_edits.csv present in the data/data_organisation folder.
+To achieve the final results based on the labeled edits,  run all the cells in `analysis_of_wikipedia_revisions.ipynb` with `all_edits.csv` present in the `data/data_organisation` folder.
 
 
 ## Files
